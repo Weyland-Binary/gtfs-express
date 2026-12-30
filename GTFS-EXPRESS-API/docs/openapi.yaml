@@ -1,0 +1,2984 @@
+# GTFS Express API — OpenAPI 3.0.3 surface.
+#
+# Source of truth for the HTTP contract: src/routes/gtfsRoutes.js (mounted
+# under /gtfs) plus GET /health (src/app.js). The Jest test
+# src/__tests__/openapiCoverage.test.js enforces a strict bijection between
+# this file and the router: adding/removing/renaming a route without
+# updating this spec fails the suite.
+#
+# Served at runtime by src/app.js:
+#   GET /gtfs/openapi.yaml — this document
+#   GET /gtfs/docs         — interactive Swagger UI
+openapi: 3.0.3
+info:
+  title: GTFS Express API
+  version: 1.0.0
+  description: |-
+    Professional GTFS Schedule editor and validator — REST surface of the GTFS Express backend.
+
+    ## Session model
+
+    The API is **session-based**: `POST /gtfs/upload` (or `GET /gtfs/load-sample`) creates an
+    isolated, in-memory-style SQLite database under `uploads/{sessionId}/gtfs.db` and returns a
+    UUIDv4 `sessionId`. Every subsequent call targets that database through the `X-Session-ID`
+    header. There is **no global persistent database**: sessions expire after a TTL (2 h dev / 1 h
+    prod) and the server enforces a concurrent-session cap (HTTP 503 beyond it). Work is persisted
+    by re-exporting the feed as a GTFS ZIP (`GET /gtfs/edit/export`) and by the workspace's projects
+    and their frozen versions (`/gtfs/workspace`).
+
+    A session opened by a signed-in account (an upload, a catalogue feed, a share, a restored version)
+    answers that account only, or an account reaching a workspace project the session is bound to:
+    anyone else gets 403 SESSION_NOT_YOURS. Such a member reads the session at any role; a request
+    that changes it (`/edit/*` but its validation and previews, `/upload` under its id, `/share`,
+    `/transform/commit`, `/transform/direct`, `/transform/draft*`, the sheets' stop settings and
+    calendar and the names the model proposes for it, the release notes `/ai/summarize` keeps for a
+    changelog, the assistant's memory and attachments, a write the API does not name) needs the
+    contributor role: 403 ROLE_REQUIRED below it. The chat reads for a reader, its memory left as it is.
+    A session opened without an account keeps its id as its credential.
+
+    ## Request bodies
+
+    A JSON body is read up to 1 MB, as it is sent: a compressed one (`Content-Encoding`) is refused
+    with 415, never inflated. A route that reads more (a shape saved whole, 6 MB; a sheets PDF,
+    16 MB) reads it only for a caller it lets through: the paid offer's 401 and 402, the owner's 403
+    and what its handler asks first (a loaded network, 400 or 404; a shape's network in edit mode,
+    409) answer before a byte of it is read, the paid offer on or off. It is read in UTF-8; a body
+    over 1 MB, or sent without `Content-Length`, takes one of four places on the server and two per
+    address (503 SERVER_BUSY with `Retry-After` beyond). It holds at most one object or list per 16
+    bytes of its limit, 64 levels deep, 16 384 object shapes (an object's keys in order), none
+    followed by more than 64 keys, and 4 096 keys written as numbers, a key written with an escape
+    counted as JSON.parse reads it, a lone surrogate staying itself. The realtime check reads its
+    protobuf (20 MB) only for a loaded network, as many at once. Past a limit: 413 BODY_TOO_LARGE
+    with the route's `max_mb`.
+
+    ## Validation engine
+
+    Validation is performed by a single engine: the **MobilityData Canonical Validator** (Java JAR,
+    embedded in the Docker image). Reports are normalised to the internal shape documented in the
+    `ValidationReport` schema; `POST /gtfs/edit/validate.canonical` returns the untouched
+    canonical JSON instead. The severities are the validator's own.
+
+
+    ## Accounts and access levels
+
+    Behind `ACCOUNTS_ENABLED` (off by default). Reading a feed stays free and needs no account.
+    Signing in is a six-digit code sent by e-mail (`POST /gtfs/auth/code`, then
+    `POST /gtfs/auth/code/verify`), no password: the first verified code creates the account.
+    Under the paid offer (`PAID_ACCESS_ENABLED`) every modification needs the licence (`edit` and
+    `studio`): a subscription (`POST /gtfs/billing/checkout`), the administrator's grant with its end
+    (`POST /gtfs/admin/users/{id}/entitlements`, after a quote: `POST /gtfs/billing/quote`), the free
+    trial (`POST /gtfs/billing/trial`, once per address), or an address of `ADMIN_EMAILS` (the
+    operator's own, without an end). Without the paid offer everything is open. The session is a cookie
+    (`gtfs_session`; HttpOnly, SameSite=Lax, Path=/, Secure over https, 30 days sliding on use).
+    Error codes: `ACCOUNTS_DISABLED` (503), `INVALID_INPUT` (400), `LOGIN_CODE_INVALID` (401),
+    `LOGIN_CODE_EXPIRED` (410), `LOGIN_CODE_LOCKED` / `LOGIN_CODE_TOO_SOON` (429),
+    `MAIL_UNAVAILABLE` (503), `MAIL_PROVIDER_ERROR` (502), `ACCOUNT_DISABLED` (403),
+    `NOT_SIGNED_IN` (401), `ENTITLEMENT_REQUIRED` (403, with `entitlement`), `USER_NOT_FOUND` (404),
+    `RATE_LIMITED` (429: 10 code requests or checks per 15 min per IP).
+
+    ## Servers & proxying
+
+    Direct (development) access is `http://localhost:3004` with paths as documented here. In
+    production the frontend reverse proxy exposes the same surface behind the `/api` prefix
+    (e.g. `/api/gtfs/agencies`).
+  license:
+    name: AGPL-3.0-only
+    url: https://www.gnu.org/licenses/agpl-3.0.html
+servers:
+  - url: /
+    description: "Direct access (development: http://localhost:3004). In production the API is exposed
+      behind the /api prefix by the reverse proxy."
+tags:
+  - name: Health
+    description: Liveness probe.
+  - name: Upload
+    description: "Feed ingestion: GTFS ZIP upload, demo feed, public upload counters."
+  - name: Read
+    description: Read-only feed exploration endpoints (HTTP-cached against the session edit counter).
+  - name: Search & Stats
+    description: Free-text search and aggregated feed statistics.
+  - name: Edit Session
+    description: "Edit-mode lifecycle: enter (the licence under the paid offer), exit, status."
+  - name: Edit
+    description: Transactional mutations on GTFS tables — generic CRUD envelope, see the Edit CRUD
+      pattern section.
+  - name: Validation
+    description: On-demand canonical validation, locales and the rule catalogue.
+  - name: Share
+    description: Public read-only shares of a feed (snapshot behind a token, card, hosted GTFS zip, published versions with a changelog).
+  - name: Realtime
+    description: GTFS-Realtime feeds checked against the loaded static feed.
+  - name: Network
+    description: "The public feeds serving a place and one opened as it is, the brief's documents, the coherence report of the session's feed."
+  - name: Export
+    description: "Re-export the (edited) feed as a GTFS ZIP: a delivery, validated by the canonical validator before anything streams (503 when it cannot answer, 422 on errors above the session's baseline; the force bypass is removed)."
+  - name: Admin
+    description: Operator dashboard endpoints, gated by X-Admin-Token.
+  - name: Config
+    description: Public feature flags.
+  - name: Billing
+    description: "The paid offer (PAID_ACCESS_ENABLED with ACCOUNTS_ENABLED, off by default): reading stays free (explore, validate, share, the coherence report, the public feeds); editing the open network (entering edit mode, every change under /edit, importing a project, GET /edit/export and the project file) and the Change Studio (by hand or with the assistant: /network and /transform except the catalogue, the coherence report and the open network's operations, overview and health; and the workspace project's work: creating, saving, freezing and restoring a version, adding a document, building and marking the delivery package) need an account holding the entitlement, from an active subscription or granted by the administrator. Checked on every request: 401 NOT_SIGNED_IN { entitlement, paid: true } without an account, 402 SUBSCRIPTION_REQUIRED { entitlement } without the entitlement, 503 ACCOUNTS_DISABLED when the server has no accounts. GET /config/features announces the same states (access.edit, access.studio_access) before any work. Stripe is the payment provider: Checkout and Customer Portal sessions are created server side (STRIPE_SECRET_KEY, STRIPE_PRICE_PRO, STRIPE_PRICE_TEAM), or the payment links are used (STRIPE_CHECKOUT_URL_*) with the account as client reference; the signed webhook (STRIPE_WEBHOOK_SECRET) is the only writer of a subscription."
+  - name: Accounts
+    description: "User accounts (ACCOUNTS_ENABLED, off by default: every route answers 503 ACCOUNTS_DISABLED). Three access levels: reading a feed is free and needs no account; signing in is a code sent by e-mail (no password); under the paid offer the licence (a subscription, the administrator's grant, the free trial, the operator's own address) holds the `edit` and `studio` entitlements. Cookie session `gtfs_session` (HttpOnly, SameSite=Lax, Secure over https, 30 days sliding)."
+paths:
+  /health:
+    get:
+      tags:
+        - Health
+      summary: Liveness probe (no session required).
+      security: []
+      responses:
+        "200":
+          description: Service is up.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: ok
+                  uptime:
+                    type: number
+                    description: Process uptime in seconds.
+  /gtfs/upload:
+    post:
+      tags:
+        - Upload
+      summary: Upload a GTFS ZIP and create an isolated session (SQLite DB).
+      description: Validates the archive (canonical MobilityData engine), migrates it to a per-session
+        SQLite database and returns the session ID to use in `X-Session-ID`. If the header carries
+        an existing session ID, the session content is replaced (any open edit session is dropped).
+        Rate-limited per IP. The verified report of the feed as uploaded is the session's
+        modification baseline, written once per feed, and every later delivery (commit, export,
+        share) refuses only the errors above it (see Delivery guarantees). The answer does not wait
+        for the validator. Once the import is done it carries the verdict when it is already there
+        (the same files read before), else a `validationReport` whose `unverified` and `pending` are true,
+        and POST /edit/validate then answers the opening's own verdict when it is in (the baseline
+        is written at that moment; a draft, an export and a share wait for it). A validator that fails
+        does not refuse the upload, the network opens unverified (`validationReport.unverified`,
+        `engineError`), or on the checks that ran when some of them crashed
+        (`validationReport.incomplete` with its code, total and checks), and every delivery refuses
+        it 503 VALIDATOR_FAILED until the validation is complete (G1). A required value the import
+        tolerates (route_type, agency_url, feed_info's publisher and language) is loaded empty for
+        the person to fill in; an empty id, reference, sequence, date, coordinate or time zone is
+        refused 400 REQUIRED_FIELDS_MISSING. A double quote is special only when it opens a cell; a
+        quoted cell still open at the end of its file refuses the upload, 422 UNCLOSED_QUOTE. A row
+        holding more cells than its header is never loaded shifted. When the cells past the header
+        hold something, or are not as many as the file's rows usually end on, it is kept aside as
+        read (reason kind invalid_row_length in `importAdjustmentDetails`, listed by
+        GET /gtfs/edit/aside) and every export gives it back as long; when they are all empty and
+        every row of the file ends so (a comma closing each row) the rows load as their named cells
+        (`importAdjustmentDetails.<table>.trailing_cells`), and the report and the baseline kept
+        are those of the network as loaded (`validationReport.import_settled`), since the
+        validator refuses such rows in the file as uploaded. A row shorter than its header loads
+        with its missing cells empty. A column whose header cell is empty is a column of the file
+        still, its values kept by row and written back by every export at its place, its name empty
+        as it came (`importAdjustmentDetails.<table>.nameless_columns`, the places of such columns
+        counted from 1 as the validator's empty_column_name counts them, and `nameless_values`, the
+        rows holding a value under one); the validator's error stays the feed's own until the column
+        is named or removed. A second copy of a row is folded as an exact duplicate only when it
+        holds the same values in every column, those its file adds to the specification included;
+        one that differs there alone is kept aside (reason kind duplicate_key). An archive is told by its signature alone, whatever its name and the
+        type it is sent with. An entry name written with backslashes (a
+        Windows tool's zip) is a path like any other. An archive that holds none of a feed's files but one
+        archive (a feed published as the zip of a zip) is opened on that archive, one level deep, its bytes
+        and its entries counted with the outer archive's against the same ceilings; several archives, or an
+        archive inside the one inside, are refused 422 ZIP_NESTED. An archive that is whole and cannot be
+        read as it is is refused for what it is, never as damaged, with the `files` it names, 422
+        ZIP_ENCRYPTED (a password), 422 ZIP_METHOD_UNSUPPORTED (a compression method other than Deflate,
+        named in `method`), 422 ZIP_ENTRY_NAME (a .txt or .geojson entry whose name holds a NUL character,
+        is longer than 255 bytes or is refused by the volume). Each file is held to the CRC-32 and the size the
+        archive's directory records, and never unpacked past that size; one that is not those bytes is refused
+        400 ZIP_UNREADABLE with `reason` file_damaged and the `files` it names, never opened changed. An entry
+        whose name starts with « _ » (the session's own files) is never written; one the door does not keep is
+        never unpacked and counts nothing against the 2 GiB ceiling. A directory past 4 MiB, the outer and the
+        inner archive's together, is refused 400 TOO_MANY_FILES before its names are read. A second upload on a
+        session whose upload is under way is refused 409 UPLOAD_IN_PROGRESS, nothing of the first touched. An
+        upload holds its place among the archives read at once (503 SERVER_BUSY past four an address, twelve in
+        all, a published feed's among them) until its work ends, whether its sender waits or hangs up; one whose
+        sender hung up before its work started takes a place again only within those caps, else it is not read.
+        stops.txt is required unless the feed holds its
+        places as zones in locations.geojson (GTFS-Flex). A file that cannot be read as its table is
+        refused by its cause before anything is validated (422 UTF16_FILE, BLANK_FIRST_LINE, SEMICOLON_SEPARATED,
+        TAB_SEPARATED, HEADER_CASE, DUPLICATE_COLUMNS). Asked with the header X-Read-Before-Timetables set to 1 (the
+        reader's openings), a feed whose stop_times.txt is large (64 MB by default,
+        IMPORT_STAGED_FROM_MB) is answered before its stop times are in, the answer carrying
+        `timetables` with `loading` true and the opening's `progress` id. The network is then read at once, a
+        request that cannot be answered without the stop times is refused 425 TIMETABLES_LOADING with `done` and
+        `total` (every write is, and anything not proven the same without them), GET /gtfs/import/timetables says
+        where the load stands, and the session is whole once it answers so. Stop times that cannot be loaded
+        close the session, and the next request on it is answered the upload's own refusal.
+      parameters:
+        - $ref: "#/components/parameters/ImportProgress"
+        - name: door
+          in: query
+          required: false
+          description: "repair: the door rewrites the files it would refuse for a cause it can correct (UTF16_FILE, BLANK_FIRST_LINE, SEMICOLON_SEPARATED, TAB_SEPARATED, HEADER_CASE, DUPLICATE_COLUMNS, whose refusal says repairable true), losing nothing: UTF-8, no empty line before the header, commas, a number column's decimal comma made a point, column names in lower case, a name written twice kept as <name>__2. What each file received is answered in meta.doorRepairs [{ file, causes, encoding?, decimals?, columns?, renamed? }]."
+          schema:
+            type: string
+            enum: [repair]
+      requestBody:
+        $ref: "#/components/requestBodies/GtfsZipUpload"
+      security: []
+      responses:
+        "200":
+          $ref: "#/components/responses/UploadOk"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "422":
+          description: "A zip that is no feed, or a file of it that cannot be read, each with the `files` it names: NOT_GTFS,
+            DUPLICATE_FILES; ZIP_ENCRYPTED; ZIP_METHOD_UNSUPPORTED with the `method`; ZIP_NESTED (the archives it holds
+            in place of a feed's files); ZIP_ENTRY_NAME (a name no file can take); UNCLOSED_QUOTE with the `line` where
+            a quoted cell opens and never closes; UTF16_FILE with
+            its `encoding`; BLANK_FIRST_LINE (an empty line before the header); SEMICOLON_SEPARATED and TAB_SEPARATED (the columns' separator is not a comma); HEADER_CASE
+            with the `columns` written in another case than the specification's; DUPLICATE_COLUMNS with the `columns`
+            a header names twice."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Refusal"
+        "413":
+          description: "FILE_TOO_LARGE, the archive is past the door's ceiling (`max_mb`), or FEED_TOO_LARGE, its files
+            are past what a feed may hold."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Refusal"
+        "409":
+          description: "UPLOAD_IN_PROGRESS, an upload on the same session is under way: nothing of it is touched."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Refusal"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          $ref: "#/components/responses/SessionSaturated"
+        "507":
+          description: "STORAGE_FULL, the server's volume has no room for this network once loaded (`needed_mb`,
+            `free_mb`). Nothing is kept of it."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Refusal"
+  /gtfs/import/timetables:
+    get:
+      tags:
+        - Upload
+      summary: "Where the stop times of a network read before they were in stand: { state } loading or swapping with
+        done, total (bytes of the feed) and the opening's progress id; failed with status and the refusal the
+        upload would have answered; else whole, with importAdjustments, importAdjustmentDetails, blankRows and
+        counts when its import was read apart. A session that never loaded apart is whole."
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+  /gtfs/load-sample:
+    get:
+      tags:
+        - Upload
+      summary: Load the bundled demo GTFS feed into a new session.
+      description: Its verified validation report is the session's modification baseline (written once), like an upload's.
+      parameters:
+        - $ref: "#/components/parameters/ImportProgress"
+      security: []
+      responses:
+        "200":
+          $ref: "#/components/responses/UploadOk"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          $ref: "#/components/responses/SessionSaturated"
+  /gtfs/import/progress/{id}:
+    get:
+      tags:
+        - Upload
+      summary: Follow a network's opening while its request runs.
+      description: "An event stream of the stages of the upload, the demo or the published feed whose request carried
+        X-Import-Progress with this id: `progress` events with { stage, done?, total? }, the stage one of download
+        (bytes), unpack, validate, queue (another import runs), read (bytes parsed), write (rows loaded), done or failed;
+        the stream ends after done or failed. Open it with the request: only the request enters the opening, and a
+        stream opened first waits for it, 30 seconds at most. An opening is forgotten ten minutes after its last stage
+        (500 at most, the oldest giving way); four readers at most per opening (429)."
+      security: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          $ref: "#/components/responses/SseOk"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+  /gtfs/agencies:
+    get:
+      tags:
+        - Read
+      summary: List all agencies of the session feed, and as `missing` an agency its lines name that agency.txt does not hold.
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /gtfs/routes/{agency_id}:
+    get:
+      tags:
+        - Read
+      summary: List routes operated by an agency.
+      parameters:
+        - name: agency_id
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /gtfs/directions/{route_id}/{date}:
+    get:
+      tags:
+        - Read
+      summary: List directions served by a route on a given date.
+      description: >-
+        Each direction with its label, its headsigns and its trips that date. A route none of whose trips writes
+        direction_id, and whose trips run both ways, is answered in the directions its trips' stop sequences give
+        (the feed model's reading, the same numbers on every date), each marked `inferred: true` and labelled
+        without a number, two named alike told apart by where their trips end, else by the first stop where they part
+        (`via`); such a direction is never written to the feed. Otherwise the trips without direction_id are the
+        direction `null`.
+      parameters:
+        - name: route_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: date
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Service date in YYYYMMDD format.
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /gtfs/stops_and_times/{route_id}/{direction_id}/{date}:
+    get:
+      tags:
+        - Read
+      summary: Stop-by-trip departure time grid for a route, direction and date.
+      parameters:
+        - name: route_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: direction_id
+          in: path
+          required: true
+          schema:
+            type: string
+          description: 0 or 1, inferred on a route whose trips write none (GET /directions), or `null` for the trips without direction_id.
+        - name: date
+          in: path
+          required: true
+          schema:
+            type: string
+          description: Service date in YYYYMMDD format.
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /gtfs/stops/all:
+    get:
+      tags:
+        - Read
+      summary: List every stop in the feed.
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /gtfs/shapes/{route_id}/{direction_id}:
+    get:
+      tags:
+        - Read
+      summary: Shape polylines for a route and direction.
+      parameters:
+        - name: route_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: direction_id
+          in: path
+          required: true
+          schema:
+            type: string
+          description: 0 or 1, inferred on a route whose trips write none (GET /directions), or `null` for the trips without direction_id.
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /gtfs/calendar/{route_id}:
+    get:
+      tags:
+        - Read
+      summary: Calendar rows attached to a route.
+      parameters:
+        - name: route_id
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /gtfs/calendar_dates/{route_id}:
+    get:
+      tags:
+        - Read
+      summary: Calendar date exceptions attached to a route.
+      parameters:
+        - name: route_id
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /gtfs/calendar_service/{service_id}:
+    get:
+      tags:
+        - Read
+      summary: Calendar row for a service_id.
+      parameters:
+        - name: service_id
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /gtfs/calendar_dates_service/{service_id}:
+    get:
+      tags:
+        - Read
+      summary: Calendar date exceptions for a service_id.
+      parameters:
+        - name: service_id
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /gtfs/days:
+    get:
+      tags:
+        - Read
+      summary: "The network's days over a window around today (its whole validity when it holds in 400 days, else 400 days from 45 days before today, kept inside the validity): each date's day class as the stop sheets read them (the working days, the rest days, a block run otherwise, a public holiday counted with the rest day it is run like; two regimes alike by the journeys they run, never by their services' ids; the names confirmed for the sheets' calendar laid over them) and the trips it runs (frequencies.txt expanded), the network's or a line's with `route_id`. Free, like the reader. Read only."
+      security:
+        - SessionId: []
+      parameters:
+        - name: route_id
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: today
+          in: query
+          required: false
+          description: "The reader's day (YYYY-MM-DD); the server's otherwise."
+          schema:
+            type: string
+      responses:
+        "200":
+          description: "{ today, window: { from, to }, route_id, classes: [{ id, kind, dows, colour, days, ranges: [[from, to]], holidays, name, school }], days: [[class index or -1, trips], …], one per date from window.from }"
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "422":
+          description: "NO_SERVICE_DATES"
+  /gtfs/inventory/{kind}:
+    get:
+      tags:
+        - Read
+      summary: "One page of the network's inventory: its lines, stops, trips, shapes, services or agencies, each row with what the feed says of it, what the network makes of it over its whole period (a line's directions, trips, stops, shapes, first and last departure and days of service; a stop's lines and the trips that call there; a trip's days of service; a shape's length and trips; a service's week, period, exceptions, days of service, first and last day, trips and lines; an agency's lines; frequencies.txt expanded) and what the validator's last report of the network cites of it (findings: errors, warnings and the rules, a stop time or a frequency counted with its trip, an exception with its service; report.sampled the rules of the kind's files the validator cited only part of). Searched with accents folded over the names and ids, narrowed to a line or an agency, filtered by named quick filters (each counted in `facets` among the rows the search leaves) and sorted on the server, empty values last. Free, like the reader. Read only."
+      security:
+        - SessionId: []
+      parameters:
+        - name: kind
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [routes, stops, trips, shapes, services, agencies]
+        - name: q
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: sort
+          in: query
+          required: false
+          description: "A column of the kind (name, trips, days, passages, first, length, findings…); the kind's own order otherwise."
+          schema:
+            type: string
+        - name: dir
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [asc, desc]
+        - name: filters
+          in: query
+          required: false
+          description: "Quick filters separated by commas (routes: never_runs, unshaped; stops: boarding, stations, not_accessible, accessibility_unknown, unserved; trips: never_runs, unshaped, no_headsign, frequency; shapes: unused; services: never_runs, unused, dates_only; every kind: with_findings)."
+          schema:
+            type: string
+        - name: route
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: agency
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: service
+          in: query
+          required: false
+          description: "Trips: one service's only."
+          schema:
+            type: string
+        - name: ids
+          in: query
+          required: false
+          description: "1: every matching id (up to 100 000) as { kind, total, matched, ids }, for a selection of the whole list."
+          schema:
+            type: string
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+        - name: limit
+          in: query
+          required: false
+          description: "At most 500."
+          schema:
+            type: integer
+        - name: whole
+          in: query
+          required: false
+          description: "1: every matching row at once (up to 100 000), for a file written by the browser."
+          schema:
+            type: string
+      responses:
+        "200":
+          description: "{ kind, total, matched, offset, rows (each with findings: { errors, warnings, rules } or null), facets: { filter: count }, report: { read, sampled } }"
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+  /gtfs/inventory/{kind}/{id}/geometry:
+    get:
+      tags:
+        - Read
+      summary: "What a line, a stop, a trip or a shape looks like on a map: { kind, id, lines: [{ points: [[lat, lon]], color, drawn }], stops: [{ id, name, lat, lon, focus? }] }, a path no shape gives drawn straight between the stops (drawn false), a line of more than 4 000 points thinned; an id the feed does not hold answers nothing to draw. Free, like the reader. Read only."
+      security:
+        - SessionId: []
+      parameters:
+        - name: kind
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [routes, stops, trips, shapes]
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: "{ kind, id, lines, stops }"
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+  /gtfs/statistics:
+    get:
+      tags:
+        - Search & Stats
+      summary: "The feed's figures for the overview, counted in the database: entity counts, the calendar period, the frequencies and the service span (the earliest and the latest departure, compared as times). `totalStops` counts the stops a rider boards at (`location_type` empty or 0), not the stations, entrances, nodes and boarding areas stops.txt also lists. With `agency_id` in a feed of several agencies, the figures of that agency's lines: the period and the frequencies stay the network's, and an agency without a line is answered the network."
+      security:
+        - SessionId: []
+      parameters:
+        - name: agency_id
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: "{ totalAgencies, totalRoutes, totalStops, totalTrips, totalShapes, totalServices, totalStopTimes, agencyList: [{ agency_id, agency_name }], agencyNames, calendarPeriod: { startDate, endDate }, hasFrequencies, totalFrequencies, serviceSpan: { earliest, latest } } — serviceSpan as \"HH:MM\", null without a timed departure."
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /gtfs/quality_audit:
+    get:
+      tags:
+        - Search & Stats
+      summary: Semantic quality audit of the feed (speeds, duplicate stops, naming, timetable holes, transfers, services that never run, lines without trips, colours), silent on what a notice of the validator names.
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /gtfs/all_shapes:
+    get:
+      tags:
+        - Read
+      summary: "Every shape of the feed with its points in sequence, in the order the feed wrote them, with the stops and the lines' colours (map overview); an agency's only with agency_id. With simplify=1 a shape of more than 200 points loses the points a map can drop without the line moving by more than about one metre."
+      parameters:
+        - name: agency_id
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: simplify
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: ["1"]
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /gtfs/shapes_for_route/{route_id}:
+    get:
+      tags:
+        - Read
+      summary: "Shapes referenced by the trips of a route: each with its points, its trips' directions, a sample of its trips and the ordered stops of its trip with the most stop_times (with that trip's arrival and departure times, so an editor can read a leg's speed)."
+      parameters:
+        - name: route_id
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /gtfs/route_patterns/{route_id}:
+    get:
+      tags:
+        - Read
+      summary: "Stop patterns of a route (ordered stops, trips following each pattern, shapes in use). Each stop carries the arrival_time and departure_time of the pattern's first trip by id, as written: the trip the shape health reads its speeds on. A stop served only on booking by every trip of the pattern, beside regular calls, carries on_demand true."
+      parameters:
+        - name: route_id
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /gtfs/shape_coverage/{agency_id}:
+    get:
+      tags:
+        - Read
+      summary: Per-route trip counts, trips without shape and distinct shapes for an agency.
+      parameters:
+        - name: agency_id
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /gtfs/shapes_unused:
+    get:
+      tags:
+        - Read
+      summary: Shapes no trip references (up to 200, with their points).
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /gtfs/upload-stats:
+    get:
+      tags:
+        - Upload
+      summary: Public aggregate upload statistics.
+      security: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+  /gtfs/admin/client-address:
+    get:
+      tags:
+        - Admin
+      summary: The caller's address as the API sees it behind the proxies.
+      description: >-
+        To set TRUST_PROXY_HOPS from what the server receives (DEPLOYMENT.md,
+        "Client addresses behind the proxies"). `ip` is req.ip under the
+        current setting (`trust_proxy_hops`); `forwarded_for` is the
+        X-Forwarded-For header as received, left to right; `chain` gives, for
+        each possible hop count, the address req.ip would be (`hops` 0: the
+        socket's peer, 1: the last X-Forwarded-For entry, and so on). Called
+        from the owner's own computer, the right setting is the smallest
+        `hops` whose `ip` is the owner's public address. Not cached.
+      security:
+        - AdminToken: []
+      responses:
+        "200":
+          description: The address and the forwarding chain.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ip:
+                    type: string
+                  trust_proxy_hops:
+                    type: integer
+                    minimum: 0
+                  forwarded_for:
+                    type: array
+                    items:
+                      type: string
+                  chain:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        hops:
+                          type: integer
+                        ip:
+                          type: string
+                          nullable: true
+                  ts:
+                    type: string
+                    format: date-time
+        "401":
+          description: Missing or wrong X-Admin-Token.
+        "503":
+          description: ADMIN_TOKEN is not set (the admin surface is off).
+  /gtfs/admin/ai-usage:
+    get:
+      tags:
+        - Admin
+      summary: Live AI cost-limiter counters (hourly / daily windows).
+      description: >-
+        `global` (the server-wide 24 h budget, used and limit), `perCode` (each
+        key's daily and hourly use) and `budget`: the server-wide daily budget
+        beside the per-key daily quotas (`global_daily`, `per_code_daily`
+        without a licence, `licensed_daily` of a licensed account), with
+        `consistent` false and `warnings` when a per-key quota is above the
+        global budget and so can never be reached, or an account's envelope in
+        euros above the server's day in money (`spend_daily_eur`); `spend` the
+        server's estimated AI spend of the UTC day in euros and its ceiling
+        (DEPLOYMENT.md, "AI budget and per-account quotas").
+      security:
+        - AdminToken: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /gtfs/admin/active:
+    get:
+      tags:
+        - Admin
+      summary: Live active-session counter.
+      security:
+        - AdminToken: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /gtfs/admin/perf/sample:
+    get:
+      tags:
+        - Admin
+      summary: Live P50/P95/P99 latency per matched route.
+      security:
+        - AdminToken: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /gtfs/admin/perf/reset:
+    post:
+      tags:
+        - Admin
+      summary: Reset the perf-stats ring buffers.
+      security:
+        - AdminToken: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /gtfs/admin/stats/reset:
+    post:
+      tags:
+        - Admin
+      summary: Archive telemetry logs and reset stats counters.
+      security:
+        - AdminToken: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /gtfs/stop_detail/{stop_id}:
+    get:
+      tags:
+        - Read
+      summary: Detailed stop record with related routes and trips, and one service day's departures; a station's are those of its platforms (listed in platforms), a platform names its station.
+      parameters:
+        - name: stop_id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: date
+          in: query
+          required: false
+          description: "The service day (YYYYMMDD) whose departures are listed, in the order of the clock: the trips of that date's services, frequencies expanded, a trip's last call left out, an untimed call at its estimated time (estimated: true), a trip without a headsign named by its last stop (last_stop_name). departures holds the first 1000, departures_total their true number, departures_date the day. Without it no departure is listed."
+          schema:
+            type: string
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /gtfs/route_detail/{route_id}:
+    get:
+      tags:
+        - Read
+      summary: Detailed route record with trips, shapes and calendars.
+      description: >-
+        Its directions are those GET /directions reads, `inferred: true` on a route whose trips write none.
+      parameters:
+        - name: route_id
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /gtfs/trip_detail/{trip_id}:
+    get:
+      tags:
+        - Read
+      summary: Detailed trip record with its stop_times.
+      description: >-
+        `trip` is the row as the feed writes it; `inferred_direction_id` is the direction a trip of a route read in
+        inferred directions is shown in.
+      parameters:
+        - name: trip_id
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /gtfs/shape_detail/{shape_id}:
+    get:
+      tags:
+        - Read
+      summary: Detailed shape record (ordered point list).
+      parameters:
+        - name: shape_id
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /gtfs/search:
+    get:
+      tags:
+        - Search & Stats
+      summary: Search stops, routes, trips and shapes by free text, at most eight each, an exact answer first, then those that start with the text, then those that hold it.
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema:
+            type: string
+          description: "Search text, compared without case nor accents against names, stop_code, trip_short_name and ids; a single character answers the lines of that number alone; at most 100 characters."
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /gtfs/journey:
+    post:
+      tags:
+        - Search & Stats
+      summary: "Passenger journey simulation: earliest-arrival itinerary between two stops on a date/time, on that date's clock (the trips of the day before still running past midnight included, each ride with its service_date), or the reason none exists; partial_scan with scanned_until when the network is too large, or its stops too many a walk apart from one another, for the whole window."
+      security:
+        - SessionId: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          description: "SERVER_BUSY, with `retryAfterSec`: the server is short of memory for this network right now; nothing is answered in part."
+  /gtfs/share:
+    post:
+      tags:
+        - Share
+      summary: "Create a public read-only share of the loaded feed: a snapshot behind a token, with its card (counts, validation, Diagnostic, network report). A DELIVERY: the snapshot (the edited state when an edit database exists) goes through the canonical validator before the share exists — 503 VALIDATOR_UNAVAILABLE / VALIDATOR_FAILED when it cannot answer, 409 VALIDATION_NEW_ERRORS { new_errors, preexisting } on errors above the session's baseline (409 VALIDATION_ERRORS { errors, warnings, by_rule } on any error when the session has no baseline); on a refusal the share folder is removed, nothing is published. A draft's session id is refused 409 DRAFT_NOT_APPLIED (a draft leaves only applied on its working copy). The validator run costs seconds on big feeds: queued behind the compute gate (429 BUSY with Retry-After beyond it). A large network's snapshot is written by another process, and its rows are counted as a stream. A share keeps a whole copy of the network: per caller (the signed-in account, else the hashed address, never the session header), SHARE_RATE_LIMIT_MAX shares and versions an hour (429 RATE_LIMITED), SHARE_MAX_PER_CALLER living shares (409 TOO_MANY_SHARES { n }) and SHARE_MAX_MB_PER_CALLER megabytes in all, versions included (413 SHARES_TOO_LARGE { max_mb }); 507 STORAGE_FULL { reason: copy, needed_mb, free_mb } when the volume has no room for the copy. Nothing is left on the volume after a refusal."
+      security:
+        - SessionId: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title:
+                  type: string
+                  maxLength: 120
+                include_names:
+                  type: boolean
+                  default: false
+                  description: "« Inclure les acceptations nominatives » (D39): keep the names (and notes) of the acknowledgements the shared state stands on. Default false: the records are anonymised when the share is created."
+      responses:
+        "201":
+          description: "{ token, secret, expiresAt, card }. `card.acknowledgements` lists the named acknowledgements the shared state stands on (the working copy's `_acknowledgements`): { id, at, scope, clauses, items } — with `by` and `note` only when `include_names` was true (`card.includes_names`, D39). `card.validation` is the report of THIS snapshot, never a stored report of an older state: { errors, warnings, infos, valid, engine, preexisting_errors (what the baseline already carried), new_errors: [] }."
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: "TOO_MANY_SHARES { n } (the caller's living shares), DRAFT_NOT_APPLIED, or the gate's VALIDATION_NEW_ERRORS { new_errors, preexisting } / VALIDATION_ERRORS { errors, warnings, by_rule } (no override; nothing published)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Refusal"
+        "413":
+          description: "SHARES_TOO_LARGE { max_mb }: the caller's living shares, versions included, would hold more than SHARE_MAX_MB_PER_CALLER megabytes. Nothing is published."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Refusal"
+        "429":
+          description: "BUSY — the compute gate is full (the validator run is queued like the demand and project work); `Retry-After` says when to try again. RATE_LIMITED — the caller's shares and versions of the hour are spent."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Refusal"
+        "503":
+          $ref: "#/components/responses/ValidatorUnavailable"
+        "507":
+          description: "STORAGE_FULL { reason: copy, needed_mb, free_mb }: the volume has no room for a copy of this network. Nothing is written."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Refusal"
+  /gtfs/share/{token}:
+    get:
+      tags:
+        - Share
+      summary: "The card of a share: title, counts, validation of the shared snapshot itself ({ errors, warnings, infos, valid, engine, preexisting_errors: what the baseline already carried, new_errors: [] }), Diagnostic, sources, versions; `acknowledgements` and `includes_names` (D39)."
+      security: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /gtfs/share/{token}/open:
+    post:
+      tags:
+        - Share
+      summary: "Open a share: a fresh session built from the snapshot (the visitor's own copy). Its verified report is the new session's modification baseline."
+      security: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "201":
+          $ref: "#/components/responses/OkJson"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/BadRequest"
+  /gtfs/share/{token}/versions:
+    post:
+      tags:
+        - Share
+      summary: "Publish the session's current feed as a new version of a share (X-Share-Secret): the link and the zip serve the latest, with a changelog (counts, routes and stops added or removed). The same delivery gate as POST /gtfs/share: the new snapshot goes through the canonical validator before it replaces the current one (503 VALIDATOR_UNAVAILABLE / VALIDATOR_FAILED, 409 VALIDATION_NEW_ERRORS above the session's baseline, 409 VALIDATION_ERRORS without one); on a refusal the staging folder is removed and the share is unchanged; a draft's session id is refused 409 DRAFT_NOT_APPLIED. 429 BUSY behind the compute gate. As for POST /gtfs/share: written by another process when the network is large, the same hourly budget per caller (429 RATE_LIMITED), the version's bytes counted with the share's against the share's caller (413 SHARES_TOO_LARGE { max_mb }), 507 STORAGE_FULL { reason: copy } when the volume has no room."
+      security:
+        - SessionId: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                note:
+                  type: string
+                  maxLength: 500
+                include_names:
+                  type: boolean
+                  default: false
+                  description: "As for POST /gtfs/share: the acknowledgements' names travel with this version only when true (D39)."
+      responses:
+        "201":
+          description: "{ token, version: { n, createdAt, counts, validation, design, note, changelog }, card }: `validation` is the report of the published snapshot ({ errors, warnings, infos, valid, engine, preexisting_errors, new_errors: [] })."
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          description: SHARE_FORBIDDEN — the share secret does not match.
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: "TOO_MANY_VERSIONS, DRAFT_NOT_APPLIED (a draft's session id), or the gate's VALIDATION_NEW_ERRORS { new_errors, preexisting } / VALIDATION_ERRORS { errors, warnings, by_rule } (no override; nothing published)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Refusal"
+        "413":
+          description: "SHARES_TOO_LARGE { max_mb }: with this version the caller's living shares would hold more than SHARE_MAX_MB_PER_CALLER megabytes. The share is unchanged."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Refusal"
+        "429":
+          description: "BUSY — the compute gate is full; `Retry-After` says when to try again. RATE_LIMITED — the caller's shares and versions of the hour are spent."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Refusal"
+        "503":
+          $ref: "#/components/responses/ValidatorUnavailable"
+        "507":
+          description: "STORAGE_FULL { reason: copy, needed_mb, free_mb }: the volume has no room for a copy of this network. The share is unchanged."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Refusal"
+  /gtfs/realtime/validate:
+    post:
+      tags:
+        - Realtime
+      summary: "Check a GTFS-Realtime feed (protobuf body, { feed } JSON, or { url }) against the loaded static feed: unknown trips/stops/routes, sequence and time order, absurd delays, vehicles outside the network, stale timestamps, alerts pointing nowhere. A protobuf body (20 MB at most, never compressed) is read only for a loaded network, two at once per address and four on the server."
+      security:
+        - SessionId: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "503":
+          description: SERVER_BUSY, too many protobuf bodies being received at once (Retry-After).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Refusal"
+  /gtfs/share/{token}/gtfs.zip:
+    get:
+      tags:
+        - Share
+      summary: The shared feed as a GTFS zip (a stable URL).
+      security: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: application/zip
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /gtfs/network/catalog:
+    get:
+      tags:
+        - Network
+      summary: "The public GTFS feeds serving a territory, most relevant first. France: the National Access Point (transport.data.gouv.fr) matched through the official geography (commune, EPCI, département, région) — local network, département, région, neighbours, national operators with stops at the place — with each feed's validity, size and page; then the Mobility Database entries it does not already publish. Elsewhere: the Mobility Database. `sources` says which answered."
+      security: []
+      parameters:
+        - name: place
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: light
+          in: query
+          required: false
+          description: "Accepted for compatibility: the place is always resolved by the geocoder alone (Nominatim). The answer has `light: true`."
+          schema:
+            type: string
+            enum: ["1", "true"]
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          description: "PLACE_NOT_FOUND: the geocoder knows no such place and no published network bears the name."
+        "502":
+          description: "CATALOG_FAILED: no catalogue could be read, or the geocoder did not answer and no French commune bears the name. To be asked again in a moment."
+  /gtfs/network/catalog/open:
+    post:
+      tags:
+        - Network
+      summary: "Open a public GTFS feed in the application as it is: downloaded to disk (public internet only, 200 MB like an upload), extracted, validated and migrated like an uploaded file into a new session. Every trip, variant, calendar exception and shape is kept, ready for the Change Studio. Its verified report is the session's modification baseline (see Delivery guarantees). Answers { sessionId, validationReport, fingerprint (the content fingerprint, as an upload's), counts, source: { url, name } }. Rate-limited like uploads."
+      parameters:
+        - $ref: "#/components/parameters/ImportProgress"
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [url]
+              properties:
+                url:
+                  type: string
+                  description: The GTFS zip (http or https; public internet only).
+                name:
+                  type: string
+                  description: The network's name, kept as the session's source name.
+                place:
+                  type: string
+                  description: The words the network was searched by. The place they name gives the validator its national rules when the catalogues do not say the feed's own country.
+                door:
+                  type: string
+                  enum: [repair]
+                  description: As the upload's door query parameter, the files the door can correct rewritten and said in meta.doorRepairs.
+      responses:
+        "201":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          description: An invalid url, or an archive refused as an upload's is (ZIP_UNREADABLE for a damaged one,
+            with `reason` file_damaged and its `files` for a file that is not the bytes its archive recorded,
+            TOO_MANY_FILES, ZIP_TOO_LARGE_UNPACKED).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          description: The feed is larger than the upload limit.
+        "422":
+          description: The URL does not return a GTFS zip (NOT_A_ZIP), or the zip is refused as an upload's is (NOT_GTFS,
+            DUPLICATE_FILES, ZIP_ENCRYPTED, ZIP_METHOD_UNSUPPORTED, ZIP_NESTED, ZIP_ENTRY_NAME, UNCLOSED_QUOTE,
+            UTF16_FILE, BLANK_FIRST_LINE, SEMICOLON_SEPARATED, TAB_SEPARATED, HEADER_CASE, DUPLICATE_COLUMNS). The zip of a zip is
+            opened as an upload's is.
+        "503":
+          description: AT_CAPACITY, or SERVER_BUSY (with Retry-After) past the archives read at once, counted with the
+            uploads (four an address, twelve in all); the place is held until the feed is read, whether its sender
+            waits or not.
+        "507":
+          description: STORAGE_FULL, the server's volume has no room for this network once loaded.
+  /gtfs/telemetry/ui:
+    post:
+      tags:
+        - Accounts
+      summary: "A step of the way to the licence the web saw, counted for the operator's console (services/admin/funnel): a visit, « Modifier » clicked, the offer shown, the sign-in opened, a way to the licence chosen. Kept with where it was asked from (a closed list per step; anything else is « other »), the signed-in account if any, and a visitor key that changes every day (no address); a visit keeps the host name of the site it came from, and is kept once per visitor and day. Nothing is kept when accounts are off. 204 whether kept or not (past 120 steps per 10 minutes from one address, nothing is kept); 400 INVALID_INPUT for a step outside the list."
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [step]
+              properties:
+                step:
+                  type: string
+                  enum: [visit, modify.click, offer.shown, signin.open, offer.choice, mobile.share, mobile.relay]
+                source:
+                  type: string
+                  description: "Where it was asked from — visit: home, reader, project, share; modify.click: home, reader; offer.shown: studio, edit, deliver, refusal, pricing; signin.open: header, offer, paywall, assistant, lock; offer.choice: trial, year, month, quote, quote_mail; mobile.share: home, relay; mobile.relay: shown, continue."
+                ref:
+                  type: string
+                  description: The referring site's host name (a visit only).
+      responses:
+        "204":
+          description: Received.
+        "400":
+          $ref: "#/components/responses/BadRequest"
+  /gtfs/config/plans:
+    get:
+      tags:
+        - Config
+      summary: The offer (« free », reading, and « pro », the licence) with its prices, limits and checkout, and the caller's plan.
+      description: >
+        plans[].price_eur is the yearly price excluding VAT (the « pro » licence's is LICENCE_PRICE_EUR_YEAR, the
+        price the payment provider charges), price_eur_month the monthly one. The « pro » plan carries
+        launch: { offer: boolean, until: "YYYY-MM-DD" | null }: offer true while the yearly price is shown as the
+        launch price (LICENCE_LAUNCH_OFFER, on by default), until its announced last day (LICENCE_LAUNCH_UNTIL, UTC)
+        or null when no end is announced; past that day offer is false. quote says whether a quote can be asked.
+      security: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+  /gtfs/config/features:
+    get:
+      tags:
+        - Config
+      summary: "Public feature flags (NL2SQL / chat availability, accounts) consumed at frontend boot. `accounts` = { enabled, signedIn, entitlements } reflects the caller's session cookie when accounts are on. `chat.reader`, the reading companion under the paid offer for a caller without the licence: { limit, used, remaining, resets } for a signed-in account, { signInRequired: true, limit } for a visitor, null otherwise (no paid offer, the companion off, the licence, or the chat unavailable). `aggregate` = { enabled }: the aggregate of several networks, switched on by AGGREGATE_ENABLED and absent from the community edition."
+      security: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+  /gtfs/auth/code:
+    post:
+      tags:
+        - Accounts
+      summary: "Send a six-digit sign-in code to an address (no password: the code verifies the address, and the first one creates the account). Always 202 for a well-formed address, whether an account exists or not (no enumeration; a disabled account gets no message). The code is kept as a keyed hash, expires after 10 minutes and allows 5 tries. 400 INVALID_INPUT, 429 LOGIN_CODE_TOO_SOON { retry_after_s } (one code a minute and six an hour per address; also 10 requests per 15 min per IP), 503 MAIL_UNAVAILABLE when the server has no e-mail provider, 502 MAIL_PROVIDER_ERROR when the provider refuses."
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email:
+                  type: string
+                  format: email
+                language:
+                  type: string
+                  description: The message's language (en fr es de pt zh hi; French when absent).
+      responses:
+        "202":
+          description: The code is on its way (or nothing is sent, the same answer).
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  sent:
+                    type: boolean
+                  expires_in_s:
+                    type: integer
+                  resend_after_s:
+                    type: integer
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "502":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /gtfs/auth/code/verify:
+    post:
+      tags:
+        - Accounts
+      summary: "Check the code and open a session (sets the gtfs_session cookie: HttpOnly, SameSite=Lax, Secure over https). The first verified code of an address creates its account (201, `created: true`), later ones sign in (200); the address is then verified. 401 LOGIN_CODE_INVALID { attempts_left }, 410 LOGIN_CODE_EXPIRED (or none asked), 429 LOGIN_CODE_LOCKED after 5 wrong tries (ask a new code), 403 ACCOUNT_DISABLED. With purpose « admin » (the operator's console) only an address of ADMIN_EMAILS is signed in; any other gets 403 ADMIN_ACCESS_DENIED, no account created and no session opened, and the refusal is recorded among the administrator's acts (console.denied, the address masked)."
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, code]
+              properties:
+                email:
+                  type: string
+                  format: email
+                code:
+                  type: string
+                  pattern: "^[0-9]{6}$"
+                purpose:
+                  type: string
+                  enum: [admin]
+      responses:
+        "200":
+          $ref: "#/components/responses/AccountOk"
+        "201":
+          $ref: "#/components/responses/AccountOk"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/NotSignedIn"
+        "403":
+          $ref: "#/components/responses/EntitlementRequired"
+        "410":
+          $ref: "#/components/responses/BadRequest"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          $ref: "#/components/responses/AccountsDisabled"
+  /gtfs/auth/logout:
+    post:
+      tags:
+        - Accounts
+      summary: "Sign out: deletes the session and clears the cookie (204 even when not signed in). With `everywhere: true`, a signed-in account ends every one of its sessions, on every device (each signs in again by a code)."
+      security:
+        - SessionCookie: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                everywhere: { type: boolean, description: "End every session of the account, not only this one." }
+      responses:
+        "204":
+          description: Signed out.
+        "503":
+          $ref: "#/components/responses/AccountsDisabled"
+  /gtfs/auth/me:
+    get:
+      tags:
+        - Accounts
+      summary: "The signed-in account (id, email, email_verified, display_name, entitlements, licence { active, source: owner | subscription | admin | trial, until, unlimited, trial_available, trial_until }, created_at)."
+      security:
+        - SessionCookie: []
+      responses:
+        "200":
+          $ref: "#/components/responses/AccountOk"
+        "401":
+          $ref: "#/components/responses/NotSignedIn"
+        "503":
+          $ref: "#/components/responses/AccountsDisabled"
+    patch:
+      tags:
+        - Accounts
+      summary: "Change the account's display name (the name the projects' journal shows; up to 80 characters, empty clears it). 400 INVALID_INPUT."
+      security:
+        - SessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [display_name]
+              properties:
+                display_name:
+                  type: string
+                  nullable: true
+                  maxLength: 80
+      responses:
+        "200":
+          $ref: "#/components/responses/AccountOk"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/NotSignedIn"
+        "503":
+          $ref: "#/components/responses/AccountsDisabled"
+    delete:
+      tags:
+        - Accounts
+      summary: "Delete the account, by its owner (the right to erasure). The account's e-mail is typed in `confirm` (400 CONFIRMATION_REQUIRED otherwise). A project the account holds and shares with other accounts is never deleted under them: 409 ACCOUNT_PROJECTS_SHARED, with the projects, their members and `action: hand_over`, until each is handed over to a member (POST /gtfs/workspace/projects/{projectId}/owner) or its members are removed. Then: every session of the account is revoked and its cookie cleared, the projects it holds are deleted (versions, documents, the public share link their delivery published), its name in the journal, reviews, acknowledgements and contract of the other projects it took part in — a project it was removed from included — is replaced by « compte supprimé » while the facts (what, when, which clause) stay, its memberships are removed, the public shares it created are deleted, its id in the event log is replaced by a pseudonym (deleted:<keyed hash>), the quotes being written to it are deleted with their files and its address leaves the other drafts (a quote sent or accepted is kept the time the privacy page states, a licence it opened on the account marked ended), and the account is deleted."
+      security:
+        - SessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [confirm]
+              properties:
+                confirm:
+                  type: string
+                  description: The account's e-mail address, typed by the person (trimmed, case-insensitive).
+      responses:
+        "200":
+          description: The account is deleted; what was removed or anonymised, counted.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  deleted:
+                    type: boolean
+                  projects_deleted:
+                    type: integer
+                  projects_anonymised:
+                    type: integer
+                  shares_removed:
+                    type: integer
+                  sessions_revoked:
+                    type: integer
+                  studio:
+                    type: object
+                    properties:
+                      deleted:
+                        type: integer
+                      anonymised:
+                        type: integer
+        "400":
+          description: "CONFIRMATION_REQUIRED: the e-mail typed is missing or is not the account's."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/NotSignedIn"
+        "409":
+          description: "ACCOUNT_PROJECTS_SHARED: projects held by the account are shared with others. `projects`: [{ kind: workspace | studio, id, name, members: [{ user_id, name, role }] }]; `action`: hand_over."
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Error"
+                  - type: object
+                    properties:
+                      action:
+                        type: string
+                        enum: [hand_over]
+                      projects:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            kind:
+                              type: string
+                              enum: [workspace, studio]
+                            id:
+                              type: string
+                            name:
+                              type: string
+                            members:
+                              type: array
+                              items:
+                                type: object
+                                properties:
+                                  user_id:
+                                    type: string
+                                  name:
+                                    type: string
+                                    nullable: true
+                                  role:
+                                    type: string
+        "503":
+          $ref: "#/components/responses/AccountsDisabled"
+  /gtfs/auth/me/export:
+    get:
+      tags:
+        - Accounts
+      summary: "The account's data as a JSON file (the rights of access and portability), `Content-Disposition: attachment`, never cached: the profile (id, email, whether and when it was verified, display_name, entitlements, the licence and its end, dates), the dates of its sessions, the quotes that name it (number, status, dates; the customer as written when the quote is addressed to it, its lines and total too once it is no longer a draft), the projects it holds or is a member of (id, name, job, its role, the members' count, dates, retention), and the journal lines, reviews, acknowledgements and contract decisions it signed in them and in the projects it was removed from (a record carrying an account id by that id alone, one without by its name or e-mail). No hash, password, code or token, and nothing of another person beyond the project names."
+      security:
+        - SessionCookie: []
+      responses:
+        "200":
+          description: "The export (`format: gtfs-express/account-export@1`)."
+          headers:
+            Content-Disposition:
+              schema:
+                type: string
+              description: 'attachment; filename="gtfs-express-mes-donnees-YYYY-MM-DD.json"'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  format:
+                    type: string
+                  exported_at:
+                    type: string
+                    format: date-time
+                  account:
+                    type: object
+                  sessions:
+                    type: array
+                    items:
+                      type: object
+                  quotes:
+                    type: array
+                    items:
+                      type: object
+                  projects:
+                    type: array
+                    items:
+                      type: object
+                  journal:
+                    type: array
+                    items:
+                      type: object
+                  reviews:
+                    type: array
+                    items:
+                      type: object
+                  acknowledgements:
+                    type: array
+                    items:
+                      type: object
+                  decisions:
+                    type: array
+                    items:
+                      type: object
+        "401":
+          $ref: "#/components/responses/NotSignedIn"
+        "503":
+          $ref: "#/components/responses/AccountsDisabled"
+  /gtfs/admin/mail/outbox:
+    get:
+      tags:
+        - Accounts
+      summary: "The last 50 messages of the `memory` mail provider (MAIL_PROVIDER=memory: the tests and the end-to-end runs read a sign-in code there), newest first; empty with any other provider."
+      security:
+        - AdminToken: []
+      responses:
+        "200":
+          description: The messages.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  provider:
+                    type: string
+                  messages:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        to:
+                          type: string
+                        subject:
+                          type: string
+                        text:
+                          type: string
+                        at:
+                          type: string
+                          format: date-time
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /gtfs/admin/users/{id}/entitlements:
+    post:
+      tags:
+        - Accounts
+      summary: "Grant or revoke entitlements ({ studio?, edit?, disabled? }, booleans; `until`: the grant's last day, YYYY-MM-DD, or null for no end — the licence bought on a quote). Disabling an account ends its sessions. 404 USER_NOT_FOUND."
+      security:
+        - AdminToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                studio:
+                  type: boolean
+                edit:
+                  type: boolean
+                disabled:
+                  type: boolean
+                until:
+                  type: string
+                  format: date
+                  nullable: true
+                kind:
+                  type: string
+                  enum: [client, tester]
+                  description: "A client's licence (bought on a quote) or a tester's: the same rights, the tester's own AI envelope (TESTER_AI_BUDGET_USD_MONTH), counted apart in the console."
+      responses:
+        "200":
+          $ref: "#/components/responses/AccountOk"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/AccountsDisabled"
+  /gtfs/billing/checkout:
+    post:
+      tags:
+        - Billing
+      summary: "A payment page for a plan (pro | team): a Checkout session created server side (mode stripe; client reference and metadata = the account's id; the return address is BILLING_RETURN_URL, else the request's allowed Origin, with ?billing=success|cancel on `return_path`), or the plan's payment link with the account as client_reference_id (mode link). Returning from it proves nothing: only the webhook opens the paid features. 409 SUBSCRIPTION_ACTIVE { portal } when the account already has one, 503 BILLING_UNAVAILABLE when payments are not configured, 502 BILLING_PROVIDER_ERROR when the provider refuses."
+      security:
+        - SessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [plan]
+              properties:
+                plan:
+                  type: string
+                  enum: [pro, team]
+                period:
+                  type: string
+                  enum: [year, month]
+                  description: How the licence is billed (default year); month is without commitment, online only
+                    (STRIPE_PRICE_PRO_MONTHLY or STRIPE_CHECKOUT_URL_PRO_MONTHLY; 503 BILLING_UNAVAILABLE without it).
+                return_path:
+                  type: string
+                  description: The web page to come back to (a same-origin path; anything else returns to /).
+      responses:
+        "200":
+          description: The payment page to open.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  url:
+                    type: string
+                  mode:
+                    type: string
+                    enum: [stripe, link]
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/NotSignedIn"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "503":
+          $ref: "#/components/responses/AccountsDisabled"
+  /gtfs/billing/portal:
+    post:
+      tags:
+        - Billing
+      summary: "The provider's management page for the account's subscription (change the plan or the card, cancel), returning to `return_path` with ?billing=portal. 404 SUBSCRIPTION_NOT_FOUND without a subscription, 503 BILLING_UNAVAILABLE, 502 BILLING_PROVIDER_ERROR."
+      security:
+        - SessionCookie: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                return_path:
+                  type: string
+      responses:
+        "200":
+          description: The management page to open.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  url:
+                    type: string
+        "401":
+          $ref: "#/components/responses/NotSignedIn"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/AccountsDisabled"
+  /gtfs/billing/subscription:
+    get:
+      tags:
+        - Billing
+      summary: "The account's subscription as the provider last said it (plan, status, active, current_period_end, cancel_at_period_end; null without one), its licence (where it comes from — the operator's own address, the subscription, the administrator's grant, the free trial — and its end), its effective entitlements and the plan it resolves to. Never cached."
+      security:
+        - SessionCookie: []
+      responses:
+        "200":
+          description: The subscription, the entitlements, the plan.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  subscription:
+                    type: object
+                    nullable: true
+                  entitlements:
+                    type: array
+                    items:
+                      type: string
+                  licence:
+                    type: object
+                  plan:
+                    type: object
+        "401":
+          $ref: "#/components/responses/NotSignedIn"
+        "503":
+          $ref: "#/components/responses/AccountsDisabled"
+  /gtfs/billing/trial:
+    post:
+      tags:
+        - Billing
+      summary: "Start the free trial of the licence (TRIAL_DAYS, 14 by default) with who tries it (name, organisation and its role — authority, operator, consultancy, other —, optionally the network and a phone; 400 INVALID_INPUT { missing, roles } without them; `language` writes the trial's three e-mails — started, ending in three days, ended — in that language): every modification and the assistant (capped at TRIAL_AI_DAILY_LIMIT a day and at TRIAL_AI_BUDGET_EUR in all, 5 € by default, summed from each call's real cost: spent, the AI routes answer 402 AI_ALLOWANCE_EXHAUSTED { allowance }) until its end, the modified network's exports, package and share included; once it ends they close like every modification, the work kept. Once per mailbox, even after the account is deleted (a keyed hash of its canonical address is kept three years: a « + » suffix and Gmail's dots ignored). 409 LICENCE_ACTIVE when a licence already runs, 409 TRIAL_USED, 403 TRIAL_EMAIL_REFUSED for a throwaway address, 403 EMAIL_UNVERIFIED, 503 TRIAL_UNAVAILABLE when the server offers none."
+      security:
+        - SessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, organisation, role]
+              properties:
+                name: { type: string, maxLength: 80 }
+                organisation: { type: string, maxLength: 160 }
+                role: { type: string, enum: [authority, operator, consultancy, other] }
+                network: { type: string, maxLength: 160 }
+                phone: { type: string, maxLength: 40 }
+                language: { type: string, description: "Two letters: the language of the trial's e-mails." }
+      responses:
+        "200":
+          $ref: "#/components/responses/AccountOk"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/NotSignedIn"
+        "403":
+          $ref: "#/components/responses/EntitlementRequired"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /gtfs/billing/quote:
+    post:
+      tags:
+        - Billing
+      summary: "Ask the operator for a quote (purchase order, transfer): an e-mail to PLAN_CONTACT_EMAIL (else SUPPORT_EMAIL), the person's address as its reply-to; the operator then grants the licence with its end date (POST /gtfs/admin/users/{id}/entitlements, `until`). Signed in or not. 400 INVALID_INPUT, 503 QUOTE_UNAVAILABLE without an operator's address or an e-mail provider, 429 with the sign-in requests' limiter (10 per 15 min per IP)."
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [organisation, name, email]
+              properties:
+                organisation:
+                  type: string
+                  maxLength: 160
+                name:
+                  type: string
+                  maxLength: 120
+                email:
+                  type: string
+                  format: email
+                phone:
+                  type: string
+                  maxLength: 40
+                seats:
+                  type: integer
+                  minimum: 1
+                message:
+                  type: string
+                  maxLength: 2000
+                language:
+                  type: string
+                  description: The language the person reads the site in; the quote is written in it when it is one of the document's.
+      responses:
+        "202":
+          description: The request is sent to the operator.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  sent:
+                    type: boolean
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+  /gtfs/billing/webhook:
+    post:
+      tags:
+        - Billing
+      summary: "The payment provider's events, raw body, signed (Stripe-Signature: HMAC-SHA256 of `<t>.<body>` with STRIPE_WEBHOOK_SECRET, five minutes' tolerance). checkout.session.completed links the subscription to the account named by its client reference; customer.subscription.created|updated|deleted write its plan, status and period. Each event is applied once (a retried one answers duplicate: true) and forgotten again when its handling fails, so that the provider's retry applies it. 400 BILLING_SIGNATURE_INVALID, 503 BILLING_UNAVAILABLE without the secret."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        "200":
+          description: Received (handled, or a duplicate).
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  received:
+                    type: boolean
+                  handled:
+                    type: boolean
+                  duplicate:
+                    type: boolean
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "503":
+          $ref: "#/components/responses/AccountsDisabled"
+  /gtfs/edit/enter:
+    post:
+      tags:
+        - Edit Session
+      summary: Enter edit mode for the session (the licence's `edit` under the paid offer).
+      security:
+        - SessionId: []
+          SessionCookie: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/EditModeRequired"
+        "404":
+          description: SESSION_NOT_FOUND (the working copy expired or was never opened here).
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          $ref: "#/components/responses/NetworkBusy"
+  /gtfs/edit/exit:
+    post:
+      tags:
+        - Edit Session
+      summary: Exit edit mode.
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "503":
+          $ref: "#/components/responses/NetworkBusy"
+  /gtfs/session/status:
+    get:
+      tags:
+        - Edit Session
+      summary: When the working copy will be swept — read only, never a touch (the heartbeat prolongs it).
+      description: >-
+        The idle time the sweep counts (folder, database, WAL, heartbeat) and the moment the session
+        expires, so the web says "expires in 10 min — Prolong" from T-10 min (target design §3.2, §9).
+        When a workspace project runs on this working copy, `snapshot` says how many edits stand since
+        its last version and the snapshot triggers (D38). 400 INVALID_SESSION without a valid id, 404
+        SESSION_NOT_FOUND once the copy is gone.
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          description: The working copy's expiry.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  ttlMs:
+                    type: integer
+                  idle_ms:
+                    type: integer
+                  expires_at:
+                    type: string
+                    format: date-time
+                  remaining_ms:
+                    type: integer
+                  snapshot:
+                    nullable: true
+                    type: object
+                    properties:
+                      edits_since_version:
+                        type: integer
+                      version_id:
+                        type: string
+                        nullable: true
+                        description: "The project's version this working copy is — restored from (« Reprendre », « Rouvrir vN ») or last frozen as — or null: an export with no retouch since delivers that version."
+                      last_edit_at:
+                        type: string
+                        nullable: true
+                      snapshot_at:
+                        type: string
+                        nullable: true
+                      edits_threshold:
+                        type: integer
+                      idle_minutes:
+                        type: integer
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/SessionNotFound"
+  /gtfs/session/heartbeat:
+    post:
+      tags:
+        - Edit Session
+      summary: Keep the session alive while a tab is open (extends the idle TTL).
+      description: >-
+        Records client activity for the session so the idle sweep spares it.
+        Not gated on edit mode. Returns the configured TTL in milliseconds so
+        the client can pace its heartbeats.
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          description: Session touched.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  ttlMs:
+                    type: integer
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          description: Unknown or expired session.
+  /gtfs/edit/status:
+    get:
+      tags:
+        - Edit Session
+      summary: Edit-mode status with table counts and pending/undone edit counters.
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+  /gtfs/edit/frequencies/{trip_id}:
+    get:
+      tags:
+        - Edit
+      summary: List frequencies records of a trip.
+      parameters:
+        - name: trip_id
+          in: path
+          required: true
+          schema:
+            type: string
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "409":
+          $ref: "#/components/responses/EditModeRequired"
+  /gtfs/edit/transfers:
+    get:
+      tags:
+        - Edit
+      summary: List transfers records.
+      description: Generic edit CRUD endpoint — request/response envelope described in the **Edit CRUD
+        pattern** section of the API description.
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "409":
+          $ref: "#/components/responses/EditModeRequired"
+  /gtfs/edit/validate:
+    post:
+      tags:
+        - Validation
+      summary: Re-run canonical validation on the session feed (rate-limited 5/min/session).
+      description: |-
+        The report the export preflight reads. A report that proves nothing is never answered as a
+        report: without the validator (no JAR, an UNVERIFIED report) the call refuses with **503**
+        `VALIDATOR_UNAVAILABLE` `{ reason: not_installed | unverified }`, and a validator that
+        crashed with **503** `VALIDATOR_FAILED` `{ validator_error, reason? }` (validatorGate.wrap and
+        assertVerified, the delivery paths' own readers), as `POST /gtfs/edit/validate.canonical`
+        refuses a report that proves nothing; neither body carries `valid` or `counts`. An unverified report is still stored as the
+        session's report, where no consumer reads it as valid.
+
+        Asked again on a working copy that has not changed since its last check, the same UTC day, the
+        report is the one kept for that copy (services/validationCache: the validator does not run again);
+        any change of its content runs it, an incomplete report is never kept (asking again runs the
+        validator again). The report kept answers the copy's exits (the export, a share, a draft's decision,
+        a draft's included) only on byte-identical files, with the same JAR and country, the same UTC day.
+
+        A verified report carries `delivery` (`ValidationDelivery`): what the export gate will decide
+        on the same feed. Against the baseline saved at ingest only NEW errors hold an export (the
+        errors the feed already had are not the user's); without a baseline any error holds it. The preflight reads it instead of counting errors on its own.
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          $ref: "#/components/responses/ValidationOk"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+        "503":
+          description: "The canonical validator could not answer, so no report is returned: VALIDATOR_UNAVAILABLE { reason: not_installed | unverified } (no JAR on this server, or an unverified report) or VALIDATOR_FAILED { validator_error, reason? } (the validator crashed or timed out; reason out_of_memory when it lacked the memory this feed needs, which is the validator's failure, never an error of the feed). An incomplete report is answered 200, with delivery.exportable false."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Refusal"
+  /gtfs/edit/validate.canonical:
+    post:
+      tags:
+        - Validation
+      summary: Re-validate and return the raw MobilityData Canonical Validator JSON shape.
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          description: "The canonical validator could not answer, as on POST /gtfs/edit/validate: VALIDATOR_UNAVAILABLE (no JAR on this server, or an unverified report) or VALIDATOR_FAILED { validator_error, reason? } (the validator crashed, timed out or lacked the memory this feed needs)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Refusal"
+  /gtfs/edit/validate/catalogue:
+    get:
+      tags:
+        - Validation
+      summary: Full validation rule catalogue (rules.json, static).
+      description: Without `lang`, rules.json as it is. With `lang`, each rule's title and description in that
+        language when the validator's messages have it, else English; the answer's
+        `language` says which one was served, and `titles` gives the title of every notice code the validator
+        can report, the catalogue's included.
+      security: []
+      parameters:
+        - name: lang
+          in: query
+          required: false
+          schema:
+            type: string
+            example: fr
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+  /gtfs/edit/aside:
+    get:
+      tags:
+        - Edit
+      summary: "The rows the import kept aside (a key missing, a duplicate key with other values, more cells than the header (reason kind invalid_row_length with rowLength and headerCount, the cells past the header under _<index> in `row`), a trip's calls following it), given back by every export as they were read. Answers { rows (500 at most), total, tables, duplicates, nameless } (duplicates: the rows aside whose key a loaded row still holds; nameless: the columns the working copy's files hold without a name, kept with their values and given back by every export, by file, their places counted from 1 as the validator's empty_column_name counts them, stops.txt: [3]), or { total, tables, duplicates, nameless } with ?summary=1. Free to read."
+      parameters:
+        - name: summary
+          in: query
+          required: false
+          schema:
+            type: string
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+  /gtfs/edit/aside/duplicates:
+    get:
+      tags:
+        - Edit
+      summary: "The duplicates the import kept aside whose key a loaded row holds, grouped by what they belong to (a trip's calls, a shape's points, a service's dates, else one key): each group its table, key, ids and rows with the values that differ from the copy the network shows, those of the columns the file adds to the specification included (a column without a name is keyed by a space and its cell's index from 0); a trip's group also its calls, first and last times, shown and in the copy. 200 groups at most; total counts them all. Free to read."
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+  /gtfs/edit/aside/{id}:
+    get:
+      tags:
+        - Edit
+      summary: "One row kept aside with the rows that go with it, its table's columns, its key columns and, for a duplicate, the version loaded under its key, with what that version holds under the columns the file adds to the specification. 404 ASIDE_ROW_NOT_FOUND."
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "404":
+          description: ASIDE_ROW_NOT_FOUND
+  /gtfs/edit/feed_info:
+    get:
+      tags:
+        - Edit
+      summary: Get the feed_info singleton record.
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "409":
+          $ref: "#/components/responses/EditModeRequired"
+  /gtfs/edit/levels:
+    get:
+      tags:
+        - Edit
+      summary: List levels records.
+      description: Generic edit CRUD endpoint — request/response envelope described in the **Edit CRUD
+        pattern** section of the API description.
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "409":
+          $ref: "#/components/responses/EditModeRequired"
+  /gtfs/edit/pathways:
+    get:
+      tags:
+        - Edit
+      summary: List pathways records.
+      description: Generic edit CRUD endpoint — request/response envelope described in the **Edit CRUD
+        pattern** section of the API description.
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "409":
+          $ref: "#/components/responses/EditModeRequired"
+  /gtfs/edit/translations:
+    get:
+      tags:
+        - Edit
+      summary: List translations records.
+      description: Generic edit CRUD endpoint — request/response envelope described in the **Edit CRUD
+        pattern** section of the API description.
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "409":
+          $ref: "#/components/responses/EditModeRequired"
+  /gtfs/edit/attributions:
+    get:
+      tags:
+        - Edit
+      summary: List attributions records.
+      description: Generic edit CRUD endpoint — request/response envelope described in the **Edit CRUD
+        pattern** section of the API description.
+      security:
+        - SessionId: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkJson"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "409":
+          $ref: "#/components/responses/EditModeRequired"
+  /gtfs/edit/export:
+    get:
+      tags:
+        - Export
+      summary: "Export the session feed as a GTFS ZIP, the working copy as it stands, in edit mode or not (with a draft open, the last version applied; a draft session itself is refused, 409 DRAFT_NOT_APPLIED): a DELIVERY, validated by the canonical validator before anything streams. The feed is compared with the session's baseline (the report of the feed as ingested): 422 VALIDATION_NEW_ERRORS { new_errors: [{ code, before, after }], preexisting } on errors above it, 422 VALIDATION_ERRORS { errors, warnings, by_rule } on any error when the session has no baseline — both with errorCount, warningCount, infoCount and the full report; 503 VALIDATOR_UNAVAILABLE / VALIDATOR_FAILED when the validator cannot answer (nothing is exported unverified, in any environment). The former admin bypass is gone: `?force=true` is refused with 400 INVALID_INPUT and audited. Pre-existing errors of the baseline are delivered announced in the `X-GTFS-Validation: preexisting-errors=<n>` header."
+      security:
+        - SessionId: []
+      parameters:
+        - name: lineEnding
+          in: query
+          required: false
+          description: "`crlf` (RFC 4180 / Excel consumers) or `lf` writes every file with that line end; absent, or anything else, each file goes out with the line end it was read with, LF for a file the feed did not carry (advisory, never a 400)."
+          schema:
+            type: string
+        - name: force
+          in: query
+          required: false
+          description: "REMOVED. `true` or `1` is refused with 400 INVALID_INPUT (force is no longer supported: fix the validation errors) and recorded as export.force_refused. No token, no header, no environment restores the bypass."
+          schema:
+            type: string
+        - name: version
+          in: query
+          required: false
+          description: "The project's version this file delivers, 1 to 9999 (the web passes the version it marks delivered: the last one, or a new version frozen from the working copy when retouches stand after it): the file is named `<network>_v<N>_<date>.zip`. v1 when absent; anything else is 400 INVALID_INPUT."
+          schema:
+            type: string
+            pattern: "^[1-9][0-9]{0,3}$"
+        - name: from
+          in: query
+          required: false
+          description: "With `to`, the network delivered for that period alone (YYYY-MM-DD or YYYYMMDD, both ends included): on a copy, each service keeps its dates in the period, a trip that runs none goes with the rows naming it, then a line left without a trip and a shape no trip draws, feed_info's dates follow; validated as any delivery and named `<network>_v<N>_<from>-<to>.zip`. A period that cannot be read is 400 INVALID_INPUT, one where no trip runs 422 PERIOD_WITHOUT_SERVICE."
+          schema:
+            type: string
+        - name: to
+          in: query
+          required: false
+          description: "The period's last date, with `from`."
+          schema:
+            type: string
+      responses:
+        "200":
+          description: "GTFS ZIP archive (application/zip), named `<network>_v<N>_<date>.zip`, or `<network>_v<N>_<from>-<to>.zip` for a period (Content-Disposition). The `X-GTFS-Validation` header is set when the feed delivered still holds errors its baseline already carried: they travel with the export, announced, never hidden."
+          headers:
+            X-GTFS-Validation:
+              description: "`preexisting-errors=<n>`: the feed delivered holds n ERROR-severity findings, all of them already in the feed as ingested (none is new). Counted in the report of what is delivered, not in the baseline's: absent once they are fixed, or when the baseline was clean."
+              schema:
+                type: string
+          content:
+            application/zip:
+              schema:
+                type: string
+                format: binary
+        "400":
+          description: "Bad session id, `?force=true` (INVALID_INPUT: the bypass is removed), or a `version` that is not an integer from 1 to 9999 (INVALID_INPUT)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Refusal"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: "DRAFT_NOT_APPLIED on a draft's own session (it leaves once applied as a version). BASELINE_ERRORS { errors, rules, preexisting } — a Studio project's working copy (bound to a workspace project) still carries errors its reference feed already had: the person downloading accepts them by name through the POST (`accept`). Nothing streamed."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Refusal"
+        "422":
+          description: "Export refused, nothing streamed: VALIDATION_NEW_ERRORS { new_errors, preexisting } (errors above the session's baseline) or VALIDATION_ERRORS { errors, warnings, by_rule } (a session without a baseline carrying errors); both carry `errorCount`, `warningCount`, `infoCount` and the full `report` (ValidationReport). No override: the errors are fixed, never delivered. PERIOD_WITHOUT_SERVICE: a period (`from`, `to`) where the network runs no trip."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Refusal"
+        "503":
+          $ref: "#/components/responses/ValidatorUnavailable"
+    post:
+      tags:
+        - Export
+      summary: "The same export with its options in the body and, on a project's network, the errors its reference feed already carried accepted by name (G4): the acceptance is kept with the working copy and with the version it still is. 409 BASELINE_ERRORS when the network holds more errors than `accept.errors`; an error the feed did not carry when it was loaded is never accepted (422 VALIDATION_NEW_ERRORS)."
+      security:
+        - SessionId: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                version:
+                  type: integer
+                from:
+                  type: string
+                to:
+                  type: string
+                lineEnding:
+                  type: string
+                changelog:
+                  type: boolean
+                accept:
+                  $ref: "#/components/schemas/DownloadAcceptance"
+      responses:
+        "200":
+          description: "GTFS ZIP archive, as the GET answers it."
+          content:
+            application/zip:
+              schema:
+                type: string
+                format: binary
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/ValidationRefused"
+components:
+  securitySchemes:
+    SessionId:
+      type: apiKey
+      in: header
+      name: X-Session-ID
+      description: UUIDv4 returned by POST /gtfs/upload or GET /gtfs/load-sample. Required by every
+        session-scoped route; strictly validated server-side (path-traversal guard).
+    AdminToken:
+      type: apiKey
+      in: header
+      name: X-Admin-Token
+      description: "Operator token (ADMIN_TOKEN env var) for the /gtfs/admin/* console endpoints: scripts and servers without accounts. The operator's own account (ADMIN_EMAILS, signed in: the gtfs_session cookie) opens them too, its acts attributed to it."
+    SessionCookie:
+      type: apiKey
+      in: cookie
+      name: gtfs_session
+      description: Account session cookie set by POST /gtfs/auth/register and /gtfs/auth/login
+        (ACCOUNTS_ENABLED). HttpOnly, SameSite=Lax, Path=/, Secure over https, 30 days sliding.
+  parameters:
+    ImportProgress:
+      name: X-Import-Progress
+      in: header
+      required: false
+      description: A UUID the page chose to follow this opening on GET /gtfs/import/progress/{id}.
+      schema:
+        type: string
+        format: uuid
+  responses:
+    PayloadTooLarge:
+      description: "Too large to keep: PROJECT_TOO_LARGE (a project document above 900 KB), VERSION_TOO_LARGE (a project's versions above WORKSPACE_MAX_VERSION_BYTES once every purgeable one is purged), or BODY_TOO_LARGE with `max_mb`: a body over its route's limit (1 MB of JSON unless the route reads more, see Request bodies), or of more objects, lists or object shapes than that limit holds. NETWORK_TOO_LARGE, with `needed_mb` and `max_mb`: the network's model would not fit this server's memory, so every route that reads it (the days, the stop sheets, the offer, the coherence report, the Change Studio) refuses before a row is read; the rest of the network is still read. A build that finds the memory short at that moment answers 503 SERVER_BUSY with `retryAfterSec`."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    SessionNotFound:
+      description: "The working copy expired or was never opened here (SESSION_NOT_FOUND): the web offers « Reprendre » (the project's version restored from its zip)."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    NotSignedIn:
+      description: "No valid account session (NOT_SIGNED_IN), or wrong credentials on sign-in
+        (INVALID_CREDENTIALS)."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    EntitlementRequired:
+      description: "The account lacks the entitlement the feature needs (ENTITLEMENT_REQUIRED, with
+        `entitlement`: edit | studio), the account is disabled (ACCOUNT_DISABLED), or its address is not
+        verified yet (EMAIL_UNVERIFIED)."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    AccountsDisabled:
+      description: User accounts are disabled on this server (ACCOUNTS_DISABLED; set ACCOUNTS_ENABLED=true).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    ServiceUnavailable:
+      description: "A service the route needs is not configured or refused (MAIL_UNAVAILABLE, MAIL_PROVIDER_ERROR, TRIAL_UNAVAILABLE, QUOTE_UNAVAILABLE)."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    AccountOk:
+      description: The account, without any hash.
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              user:
+                $ref: "#/components/schemas/Account"
+    OkJson:
+      description: Successful JSON response.
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: true
+    UploadOk:
+      description: "Feed ingested: session created (or replaced) and validated."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/UploadResult"
+    ValidationOk:
+      description: "Verified validation report in the normalised internal shape, with `delivery` (ValidationDelivery): what the export gate will decide on the same feed."
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: "#/components/schemas/ValidationReport"
+              - type: object
+                properties:
+                  delivery:
+                    $ref: "#/components/schemas/ValidationDelivery"
+    SseOk:
+      description: Server-Sent Events stream (token, sql_blocked, done… events).
+      content:
+        text/event-stream:
+          schema:
+            type: string
+    BadRequest:
+      description: "Invalid input: missing/invalid X-Session-ID, validation failure, or malformed body."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Unauthorized:
+      description: Invalid admin token.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    EditModeRequired:
+      description: Rejected by an access guard. Returned as 403 when a mutation is attempted on the
+        read-only SQL surface; edit handlers reject sessions that
+        are not in edit mode with 409 and code SESSION_NOT_IN_EDIT_MODE.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    NotFound:
+      description: Session, feed or record not found.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Conflict:
+      description: "State conflict: attachment limit reached, or a referenced chat-attachment table is
+        no longer present in the session (ATTACHMENT_LIMIT_REACHED / ATTACHMENT_NOT_FOUND)."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    NetworkBusy:
+      description: "NETWORK_BUSY, with `retryAfterSec` and `Retry-After`: another process is writing this network (a job of the correction workshop, a trial of the SQL console), so nothing was written; send the same request again after that wait."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    RateLimited:
+      description: Rate limit exceeded (global, upload, SQL, revalidation, share, comparison or sign-in limiter).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    SessionSaturated:
+      description: "Service unavailable: concurrent-session cap reached, the validation engine is
+        unavailable, or the requested server-side feature is disabled (NL2SQL kill-switch, admin
+        token unset)."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    ValidatorUnavailable:
+      description: "The canonical validator could not answer, so nothing is delivered: VALIDATOR_UNAVAILABLE { reason: not_installed | unverified } (no JAR on this server, or an unverified report) or VALIDATOR_FAILED { validator_error, reason? } (the validator crashed or timed out; reason out_of_memory when it lacked the memory this feed needs; reason validators_skipped with files when it could not read those files and so skipped the checks that read them: correct the values the report names). Nothing was written; retry once the operator installs or repairs the validator. There is no environment in which a delivery goes through unvalidated."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Refusal"
+    ValidationRefused:
+      description: "The feed as it would be delivered carries errors, and nothing was written: VALIDATION_NEW_ERRORS { new_errors: [{ code, before, after }], preexisting } — errors above the session's baseline (the verified report of the feed as ingested) — or, for a creation or a session without a baseline, VALIDATION_ERRORS { errors, warnings, by_rule: { ruleCode: count } }. No override and no acknowledgement: the plan or the feed is fixed."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Refusal"
+  requestBodies:
+    GtfsZipUpload:
+      description: Multipart form upload with the GTFS archive under the `gtfsZip` field (200 MB at most, 2 GiB
+        once unpacked, 50 feed files). The archive is written to disk as it arrives, never held in memory.
+      required: true
+      content:
+        multipart/form-data:
+          schema:
+            type: object
+            required:
+              - gtfsZip
+            properties:
+              gtfsZip:
+                type: string
+                format: binary
+  schemas:
+    DownloadAcceptance:
+      type: object
+      description: "The errors of the reference feed the person downloading accepts by name (G4), up to the count they were shown."
+      required: [baseline_errors, errors]
+      properties:
+        baseline_errors:
+          type: boolean
+          enum: [true]
+        errors:
+          description: "The count shown: the download is refused again when the network holds more."
+          type: integer
+          minimum: 1
+        by:
+          description: "The person's name; the account's when absent."
+          type: object
+          properties:
+            name:
+              type: string
+    Account:
+      type: object
+      description: A user account as returned to its owner (the admin listing adds `last_login_at`,
+        `disabled`, `granted`, `grant_until` and `trial_until`). No hash is ever returned.
+      properties:
+        id:
+          type: string
+          format: uuid
+        email:
+          type: string
+        display_name:
+          type: string
+          nullable: true
+        entitlements:
+          type: array
+          items:
+            type: string
+            enum: [edit, studio]
+        email_verified:
+          type: boolean
+        licence:
+          type: object
+          description: "Whether the licence runs and where it comes from: { active, source: owner | subscription | admin | trial | null, until (null: no end), unlimited, trial_available, trial_until }."
+        created_at:
+          type: string
+          format: date-time
+    Error:
+      type: object
+      description: Standard error envelope. `message`, `code` and `details` are present on a subset of
+        endpoints.
+      required:
+        - error
+      properties:
+        error:
+          type: string
+          description: Human-readable error (or machine code on gate endpoints).
+        message:
+          type: string
+          description: Optional human-readable detail.
+        code:
+          type: string
+          description: Optional machine-readable code (e.g. SESSION_NOT_IN_EDIT_MODE).
+        details:
+          type: array
+          items: {}
+          description: Optional structured validation violations.
+    Refusal:
+      type: object
+      description: "A refusal of a gate, as every delivery path answers it: the stable code in `error`, a human `message`, and the refusal's details spread at the top level (new_errors, preexisting, errors, warnings, by_rule, report, clauses, unacknowledged, operations, assumptions, reason, validator_error, required, integrity, steps…)."
+      required: [error]
+      additionalProperties: true
+      properties:
+        error:
+          type: string
+          description: "The code: VALIDATOR_UNAVAILABLE | VALIDATOR_FAILED (503); VALIDATION_ERRORS | VALIDATION_NEW_ERRORS (409; 422 on the two exports); CLAUSES_FAILING | CLAUSES_UNKNOWN | SOURCES_UNVERIFIED | PLAN_BLOCKED | PREVIEW_STALE | INTEGRITY_FAILED (409); ACKNOWLEDGEMENT_UNNAMED | NOT_A_SANDBOX | INVALID_INPUT (400)."
+        message:
+          type: string
+    ValidationFinding:
+      type: object
+      description: A single validator finding, normalised from the MobilityData canonical report.
+      properties:
+        ruleCode:
+          type: string
+          description: Rule code from the rules.json catalogue.
+        severity:
+          type: string
+          enum:
+            - error
+            - warning
+            - info
+        message:
+          type: string
+        secondPass:
+          type: boolean
+          description: "Present and true on a finding the second pass brought (see ValidationReport.second_pass)."
+      additionalProperties: true
+    ValidationReport:
+      type: object
+      description: Normalised validation report produced by the canonical-validator adapter.
+      properties:
+        valid:
+          type: boolean
+          description: True when the validator reports no error-severity finding.
+        errors:
+          type: object
+          description: Findings grouped by GTFS file name (e.g. `stops.txt`).
+          additionalProperties:
+            type: array
+            items:
+              $ref: "#/components/schemas/ValidationFinding"
+        counts:
+          type: object
+          properties:
+            errors:
+              type: integer
+            warnings:
+              type: integer
+            infos:
+              type: integer
+        profile:
+          type: string
+          example: canonical
+        engine:
+          type: string
+          example: mobilitydata-canonical
+        passes:
+          type: integer
+          description: "The validator's passes this report holds: 1, 2 when a second pass completed it, or 3 when a file whose column without a name was lent one then held a value or a row to set aside in turn. A baseline that says it is compared whole; a baseline saved before unread files got their second pass says none, and the errors the second pass brings in the current report are then read as the feed's own (announced in preexisting, never in new_errors)."
+        second_pass:
+          type: object
+          description: "Present when the report was completed by a second pass. One value or one row the validator cannot parse (a time written 9h10, a colour with its #, a row one cell too long, a call without its trip) leaves its whole file unread and every check reading that file skipped; what the report names is then set aside in a copy of the files, lines unmoved: a value is blanked (a web address is given a stand-in address instead, a field that requires one refusing an empty cell), the line of a row the parser refuses whole is left empty (a row of another length than its header, a row where a value the parser requires is missing or cannot be read), the empty files are left out, and the validator runs again on that copy. The report is the first pass plus what the second found that the first lacked, those findings marked secondPass. A finding of the second pass that may come from a blanking (on the blanked row unless it names another field of it, naming a stop or a shape whose position, type or distance was blanked, or showing a stand-in) is left out and counted in withheld; what a row left out brings is reported (the calls of a trip that is not read are told their trip is not there): it is the feed as whoever skips that row reads it. A column whose header cell is empty (empty_column_name, an error that leaves its file unread) is lent a name in the copy, its cells untouched: the checks then read the file, the error stays as the first pass said it, and nothing that names the column by the name it was lent is reported (counted in withheld). The validator reads a file's rows only once it reads its header: what such a file then holds that cannot be parsed is set aside the same way for one pass more. A header that names a column twice or lacks a required one is beyond a copy: the report is then incomplete."
+          properties:
+            blanked:
+              type: integer
+              description: The values set aside for the second pass.
+            rows_left_out:
+              type: integer
+              description: The rows the parser refuses whole, their lines left empty for the second pass, when any.
+            omitted:
+              type: array
+              description: The empty files left out of the second pass, when any.
+              items:
+                type: string
+            unnamed_columns:
+              type: object
+              description: By file, the places (counted from 1, as empty_column_name names them) of the columns without a name that were lent one for the second pass, when any.
+              additionalProperties:
+                type: array
+                items:
+                  type: integer
+            added:
+              type: integer
+              description: The findings the second pass added.
+            withheld:
+              type: integer
+              description: The findings of the second pass not reported, as the blanking's own.
+        import_settled:
+          type: object
+          description: "Present on the report of an opening when the import loaded rows the validator refuses in the files as uploaded: the report is then the validator's on the network as loaded, not on those files."
+          properties:
+            trailing_cells:
+              type: object
+              description: By file, the rows loaded without the empty cells they held past their header.
+              additionalProperties:
+                type: integer
+        incomplete:
+          type: object
+          description: "Present when some checks did not examine the feed: they crashed (code as the validator's system error), or were skipped for files it could not read and no second pass could complete (code validators_skipped: files names the files, validators every check skipped, why what stopped the second pass: a header it refuses for more than a column without a name (a column named twice, a required one missing), rows it lost count of (a value over several lines), more refused values or rows than it names, a line that does not hold what it says of it). What the report holds stands; a reading takes it and every delivery is refused 503 VALIDATOR_FAILED. Left incomplete for unread files, the first validation of a feed is still kept as its baseline: its counts are lower bounds, so an error a skipped check finds once the validation is complete counts as new; with checks that crashed, no baseline is kept."
+          properties:
+            code:
+              type: string
+            total:
+              type: integer
+            crashes:
+              type: array
+              items:
+                type: object
+            files:
+              type: array
+              items:
+                type: string
+            validators:
+              type: array
+              items:
+                type: string
+            why:
+              type: string
+    ValidationDelivery:
+      type: object
+      description: "What the export gate (GET /gtfs/edit/export, exportService.assertExportable) will decide on a verified report, as POST /gtfs/edit/validate returns it: against the session's baseline (the verified report of the feed as ingested) only the errors above it hold the export, by rule code — the errors the feed already had are not the user's; a session without a baseline (a network built here) must have no error at all. The export preflight reads it instead of counting errors on its own."
+      properties:
+        baseline:
+          type: boolean
+          description: The session has a modification baseline.
+        preexisting:
+          type: integer
+          description: "The baseline's error count (0 without a baseline), with the errors the second pass brings when the baseline was saved before that pass existed."
+        new_errors:
+          type: array
+          nullable: true
+          description: "The errors above the baseline by rule code (what the edits broke); null without a baseline."
+          items:
+            type: object
+            properties:
+              code:
+                type: string
+              before:
+                type: integer
+              after:
+                type: integer
+        exportable:
+          type: boolean
+          description: "No new error against the baseline; without a baseline, no error at all."
+    UploadResult:
+      type: object
+      description: Response of POST /gtfs/upload and GET /gtfs/load-sample.
+      properties:
+        sessionId:
+          type: string
+          format: uuid
+          description: Session ID to send back in X-Session-ID.
+        valid:
+          type: boolean
+        validationReport:
+          $ref: "#/components/schemas/ValidationReport"
+        fingerprint:
+          type: string
+          nullable: true
+          description: "The feed's content fingerprint: the sha256 of its feed files' names and sha256s (a JSON list in name order, the files a version's zip holds), whatever zip holds them. The same files opened again give the same one. The validator's report is kept for what it validated (the fingerprint and every other file beside the feed), its scope (a published feed's url, the demo, else the account, else the address), country and UTC day, and served again."
+        migration_ms:
+          type: number
+          description: CSV → SQLite migration duration.
+        editSessionDropped:
+          type: boolean
+          description: "Upload only: true when re-uploading over a session that had an open edit DB."
+        pendingEditsLost:
+          type: integer
+          description: "Upload only: count of pending edits discarded by the re-upload."
+        meta:
+          type: object
+          properties:
+            bomStripped:
+              type: array
+              description: The files that started with a UTF-8 BOM, left out when they were read.
+              items:
+                type: string
+            encodingFallbacks:
+              type: array
+              description: The files whose bytes are not valid UTF-8. One whose well-formed UTF-8 characters of several
+                bytes outnumber the bytes that belong to none is read as UTF-8, each of those bytes alone as its
+                Windows-1252 character (`utf-8-strays`, with their number); any other is read whole as Windows-1252
+                (one byte a character). The working copy and every export hold them in UTF-8.
+              items:
+                type: object
+                required:
+                  - fileName
+                  - encoding
+                properties:
+                  fileName:
+                    type: string
+                    example: stops.txt
+                  encoding:
+                    type: string
+                    enum:
+                      - windows-1252
+                      - utf-8-strays
+                    example: utf-8-strays
+                  strays:
+                    type: integer
+                    minimum: 1
+                    description: "With `utf-8-strays`: the bytes of the file that are not UTF-8, each read as its
+                      Windows-1252 character."
+                    example: 1
